@@ -1,43 +1,43 @@
-"""
-Chess Trainer - offline, bots only (Stockfish), with an Elo rating system.
-
-Setup:
-  1. pip install python-chess
-  2. Download Stockfish (your version, e.g. 19) from https://stockfishchess.org/download/
-  3. Set STOCKFISH_PATH below to the executable (or put it in your PATH).
-  4. python chess_trainer.py
-
-Features: 8 bot levels (~600-3190 Elo), your own Elo rating (saved), hints,
-undo-free "real game" feel, resign, and a post-game analysis that flags
-blunders / mistakes / inaccuracies with the engine's better move.
-"""
-import json, os, threading
-import tkinter as tk
-from tkinter import messagebox
+import os, json, uuid, threading, random
+from flask import Flask, jsonify, request, render_template
 import chess, chess.engine
 
-STOCKFISH_PATH = "stockfish"   # e.g. r"C:\stockfish\stockfish-windows-x86-64-avx2.exe"
-HASH_MB = 64                   # Stockfish hash size
+STOCKFISH_PATH = os.environ.get("STOCKFISH_PATH", "stockfish")  # path to your Stockfish 19 executable
+HASH_MB = 64
 THREADS = 1
-SAVE_FILE = os.path.join(os.path.expanduser("~"), ".chess_trainer.json")
 K_FACTOR = 32
-SQ = 64
-PIECES = {"P": "♙", "N": "♘", "B": "♗", "R": "♖", "Q": "♕", "K": "♔",
-          "p": "♟", "n": "♞", "b": "♝", "r": "♜", "q": "♛", "k": "♚"}
-LEVELS = [600, 900, 1200, 1500, 1800, 2200, 2600, 3190]
+SAVE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "player.json")
+
+app = Flask(__name__)
+GAMES = {}
+bot_lock, an_lock = threading.Lock(), threading.Lock()
 
 
-def load_data():
+def start_engine():
+    e = chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH)
+    opts = {}
+    if "Hash" in e.options: opts["Hash"] = HASH_MB
+    if "Threads" in e.options: opts["Threads"] = THREADS
+    e.configure(opts)
+    return e
+
+
+bot = start_engine()       # plays against you (strength-limited)
+analyst = start_engine()   # full strength: hints + game analysis
+
+
+# ---------- player rating ----------
+def load_player():
     try:
         with open(SAVE_FILE) as f:
             return json.load(f)
     except Exception:
-        return {"rating": 1200, "games": 0, "history": []}
+        return {"rating": 1200, "games": 0}
 
 
-def save_data(d):
+def save_player(p):
     with open(SAVE_FILE, "w") as f:
-        json.dump(d, f)
+        json.dump(p, f)
 
 
 def new_rating(r, opp, score):
@@ -45,253 +45,161 @@ def new_rating(r, opp, score):
     return round(r + K_FACTOR * (score - exp))
 
 
-class App:
-    def __init__(self, root):
-        self.root = root
-        root.title("Chess Trainer")
-        self.data = load_data()
-        try:
-            self.bot = self._start_engine()
-            self.analyst = self._start_engine()
-        except Exception as e:
-            messagebox.showerror("Stockfish not found",
-                                 f"Set STOCKFISH_PATH in the script.\n\n{e}")
-            raise SystemExit
-
-        self.board = chess.Board()
-        self.sel = None
-        self.hint = None
-        self.busy = False
-        self.over = True
-        self.player = chess.WHITE
-        self.bot_elo = tk.IntVar(value=1200)
-        self.color_choice = tk.StringVar(value="White")
-
-        top = tk.Frame(root)
-        top.pack(fill="x", padx=6, pady=4)
-        tk.Label(top, text="Bot Elo:").pack(side="left")
-        tk.OptionMenu(top, self.bot_elo, *LEVELS).pack(side="left")
-        tk.OptionMenu(top, self.color_choice, "White", "Black", "Random").pack(side="left")
-        tk.Button(top, text="New game", command=self.new_game).pack(side="left", padx=4)
-        tk.Button(top, text="Hint", command=self.show_hint).pack(side="left")
-        tk.Button(top, text="Resign", command=self.resign).pack(side="left", padx=4)
-        self.rating_lbl = tk.Label(top, font=("Arial", 11, "bold"))
-        self.rating_lbl.pack(side="right")
-
-        self.canvas = tk.Canvas(root, width=SQ * 8, height=SQ * 8)
-        self.canvas.pack(padx=6)
-        self.canvas.bind("<Button-1>", self.click)
-        self.status = tk.Label(root, text="Press New game", anchor="w")
-        self.status.pack(fill="x", padx=6, pady=4)
-        self.update_rating_label()
-        self.draw()
-        root.protocol("WM_DELETE_WINDOW", self.close)
-
-    # ---------- engines ----------
-    def _start_engine(self):
-        e = chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH)
-        opts = {}
-        if "Hash" in e.options: opts["Hash"] = HASH_MB
-        if "Threads" in e.options: opts["Threads"] = THREADS
-        e.configure(opts)
-        return e
-
-    def configure_bot(self):
-        elo = self.bot_elo.get()
+# ---------- game helpers ----------
+def bot_move(g):
+    elo = g["elo"]
+    with bot_lock:
         if elo >= 1320:
-            self.bot.configure({"UCI_LimitStrength": True,
-                                "UCI_Elo": min(elo, 3190), "Skill Level": 20})
-            self.bot_limit = chess.engine.Limit(time=0.6)
-        else:  # below Stockfish's min UCI_Elo: weak skill + shallow search
-            self.bot.configure({"UCI_LimitStrength": False,
-                                "Skill Level": 0 if elo <= 600 else 3})
-            self.bot_limit = chess.engine.Limit(depth=1 if elo <= 600 else 2, time=0.1)
-
-    # ---------- game flow ----------
-    def new_game(self):
-        self.configure_bot()
-        self.board = chess.Board()
-        self.sel = self.hint = None
-        self.over = False
-        c = self.color_choice.get()
-        import random
-        self.player = chess.WHITE if c == "White" else chess.BLACK if c == "Black" \
-            else random.choice([chess.WHITE, chess.BLACK])
-        self.set_status("Your move" if self.player == chess.WHITE else "Bot thinking...")
-        self.draw()
-        self.maybe_bot_move()
-
-    def maybe_bot_move(self):
-        if self.over or self.board.turn == self.player or self.board.is_game_over():
-            self.check_end()
-            return
-        self.busy = True
-        self.set_status("Bot thinking...")
-        threading.Thread(target=self._bot_think, daemon=True).start()
-
-    def _bot_think(self):
-        try:
-            mv = self.bot.play(self.board, self.bot_limit).move
-        except Exception:
-            mv = None
-        self.root.after(0, lambda: self._bot_done(mv))
-
-    def _bot_done(self, mv):
-        self.busy = False
-        if mv and not self.over:
-            self.board.push(mv)
-            self.hint = None
-            self.set_status("Your move")
-        self.draw()
-        self.check_end()
-
-    def click(self, ev):
-        if self.over or self.busy or self.board.turn != self.player:
-            return
-        f, r = ev.x // SQ, ev.y // SQ
-        if self.player == chess.WHITE:
-            sq = chess.square(f, 7 - r)
+            bot.configure({"UCI_LimitStrength": True, "UCI_Elo": min(elo, 3190)})
+            limit = chess.engine.Limit(time=0.6)
         else:
-            sq = chess.square(7 - f, r)
-        p = self.board.piece_at(sq)
-        if self.sel is None:
-            if p and p.color == self.player:
-                self.sel = sq
-        else:
-            mv = chess.Move(self.sel, sq)
-            if self.board.piece_at(self.sel).piece_type == chess.PAWN and \
-               chess.square_rank(sq) in (0, 7):
-                mv.promotion = chess.QUEEN
-            if mv in self.board.legal_moves:
-                self.board.push(mv)
-                self.sel = self.hint = None
-                self.draw()
-                self.maybe_bot_move()
-                return
-            self.sel = sq if p and p.color == self.player else None
-        self.draw()
+            bot.configure({"UCI_LimitStrength": False,
+                           "Skill Level": 0 if elo <= 600 else 3})
+            limit = chess.engine.Limit(depth=1 if elo <= 600 else 2, time=0.1)
+        mv = bot.play(g["board"], limit).move
+    g["board"].push(mv)
+    g["last"] = [chess.square_name(mv.from_square), chess.square_name(mv.to_square)]
 
-    def show_hint(self):
-        if self.over or self.busy or self.board.turn != self.player:
-            return
-        self.set_status("Calculating hint...")
-        def work():
-            m = self.analyst.play(self.board, chess.engine.Limit(depth=14)).move
-            self.root.after(0, lambda: self._hint_done(m))
-        threading.Thread(target=work, daemon=True).start()
 
-    def _hint_done(self, m):
-        self.hint = m
-        self.set_status("Hint shown (yellow squares)")
-        self.draw()
+def finish(g, score, msg):
+    p = load_player()
+    old = p["rating"]
+    new = new_rating(old, g["elo"], score)
+    p["rating"], p["games"] = new, p["games"] + 1
+    save_player(p)
+    g["over"] = True
+    g["result"] = {"msg": msg, "old": old, "new": new, "games": p["games"]}
 
-    def resign(self):
-        if not self.over and self.board.move_stack:
-            self.finish(0.0, "You resigned.")
 
-    def check_end(self):
-        if self.over or not self.board.is_game_over():
-            return
-        res = self.board.result()
-        if res == "1/2-1/2":
-            score = 0.5
-        else:
-            score = 1.0 if (res == "1-0") == (self.player == chess.WHITE) else 0.0
-        self.finish(score, f"Game over: {res}")
+def check_end(g):
+    b = g["board"]
+    if g["over"] or not b.is_game_over(claim_draw=True):
+        return
+    out = b.outcome(claim_draw=True)
+    if out.winner is None:
+        finish(g, 0.5, "Draw.")
+    elif out.winner == g["player"]:
+        finish(g, 1.0, "You win!")
+    else:
+        finish(g, 0.0, "You lose.")
 
-    def finish(self, score, msg):
-        self.over = True
-        old = self.data["rating"]
-        new = new_rating(old, self.bot_elo.get(), score)
-        self.data["rating"] = new
-        self.data["games"] += 1
-        self.data["history"].append({"bot": self.bot_elo.get(), "score": score, "rating": new})
-        save_data(self.data)
-        self.update_rating_label()
-        self.set_status(f"{msg}  Elo {old} -> {new} ({new - old:+d})")
-        if messagebox.askyesno("Game finished", f"{msg}\nElo {old} -> {new}\n\nAnalyze your game?"):
-            self.analyze()
 
-    # ---------- post-game analysis ----------
-    def analyze(self):
-        moves = list(self.board.move_stack)
-        if not moves:
-            return
-        win = tk.Toplevel(self.root)
-        win.title("Game analysis")
-        txt = tk.Text(win, width=70, height=26)
-        txt.pack(padx=6, pady=6)
-        txt.insert("end", "Analyzing...\n")
-        player, start = self.player, chess.Board()
+def payload(g):
+    b = g["board"]
+    legal = {}
+    if not g["over"] and b.turn == g["player"]:
+        for m in b.legal_moves:
+            a, t = chess.square_name(m.from_square), chess.square_name(m.to_square)
+            if t not in legal.setdefault(a, []):
+                legal[a].append(t)
+    return {"id": g["id"], "fen": b.fen(), "player": "w" if g["player"] else "b",
+            "turn": "w" if b.turn else "b", "legal": legal, "last": g["last"],
+            "over": g["over"], "result": g["result"], "check": b.is_check()}
 
-        def work():
-            b = chess.Board()
-            evs, best = [], []
-            def ev(bd):
-                return self.analyst.analyse(bd, chess.engine.Limit(depth=12))
-            for m in moves:
-                info = ev(b)
-                evs.append(info["score"].white().score(mate_score=10000))
-                best.append(b.san(info["pv"][0]) if info.get("pv") else "?")
-                b.push(m)
-            evs.append(ev(b)["score"].white().score(mate_score=10000))
-            lines, losses = [], []
-            b = chess.Board()
-            for i, m in enumerate(moves):
-                white = b.turn == chess.WHITE
-                loss = max(0, (evs[i] - evs[i + 1]) if white else (evs[i + 1] - evs[i]))
-                loss = min(loss, 1000)
-                san = b.san(m)
-                if b.turn == player:
-                    losses.append(loss)
-                    tag = "Blunder" if loss > 300 else "Mistake" if loss > 150 \
-                        else "Inaccuracy" if loss > 60 else ""
-                    if tag:
-                        lines.append(f"Move {b.fullmove_number}: {san} - {tag} "
-                                     f"(-{loss/100:.1f}). Better: {best[i]}")
-                b.push(m)
-            avg = sum(losses) / max(1, len(losses))
-            head = f"Average centipawn loss: {avg:.0f}\n" \
-                   f"(lower is better; <30 strong, 30-60 good, >100 needs work)\n\n"
-            out = head + ("\n".join(lines) if lines else "No major errors - well played!")
-            self.root.after(0, lambda: (txt.delete("1.0", "end"), txt.insert("end", out)))
-        threading.Thread(target=work, daemon=True).start()
 
-    # ---------- drawing ----------
-    def draw(self):
-        c = self.canvas
-        c.delete("all")
-        flip = self.player == chess.BLACK
-        targets = set()
-        if self.sel is not None:
-            targets = {m.to_square for m in self.board.legal_moves if m.from_square == self.sel}
-        for r in range(8):
-            for f in range(8):
-                sq = chess.square(7 - f, r) if flip else chess.square(f, 7 - r)
-                col = "#f0d9b5" if (f + r) % 2 == 0 else "#b58863"
-                if sq == self.sel: col = "#7fc97f"
-                elif self.hint and sq in (self.hint.from_square, self.hint.to_square): col = "#f6e05e"
-                x, y = f * SQ, r * SQ
-                c.create_rectangle(x, y, x + SQ, y + SQ, fill=col, outline="")
-                if sq in targets:
-                    c.create_oval(x + 24, y + 24, x + 40, y + 40, fill="#555", outline="")
-                p = self.board.piece_at(sq)
-                if p:
-                    c.create_text(x + SQ / 2, y + SQ / 2, text=PIECES[p.symbol()],
-                                  font=("Arial", 40))
+def get_game():
+    g = GAMES.get((request.get_json(silent=True) or {}).get("id"))
+    return g
 
-    def set_status(self, t): self.status.config(text=t)
-    def update_rating_label(self):
-        self.rating_lbl.config(text=f"Your Elo: {self.data['rating']}  (games: {self.data['games']})")
 
-    def close(self):
-        for e in (self.bot, self.analyst):
-            try: e.quit()
-            except Exception: pass
-        self.root.destroy()
+# ---------- routes ----------
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+@app.route("/api/rating")
+def rating():
+    return jsonify(load_player())
+
+
+@app.route("/api/new", methods=["POST"])
+def new_game():
+    d = request.get_json()
+    color = d.get("color", "White")
+    player = chess.WHITE if color == "White" else chess.BLACK if color == "Black" \
+        else random.choice([chess.WHITE, chess.BLACK])
+    g = {"id": uuid.uuid4().hex, "board": chess.Board(), "player": player,
+         "elo": int(d.get("elo", 1200)), "over": False, "result": None, "last": None}
+    GAMES[g["id"]] = g
+    if player == chess.BLACK:
+        bot_move(g)
+    return jsonify(payload(g))
+
+
+@app.route("/api/move", methods=["POST"])
+def move():
+    g = get_game()
+    d = request.get_json()
+    if not g or g["over"] or g["board"].turn != g["player"]:
+        return jsonify(error="Not your move"), 400
+    b = g["board"]
+    try:
+        mv = chess.Move.from_uci(d["from"] + d["to"])
+        if mv not in b.legal_moves:
+            mv = chess.Move.from_uci(d["from"] + d["to"] + "q")   # auto-queen
+    except Exception:
+        return jsonify(error="Bad move"), 400
+    if mv not in b.legal_moves:
+        return jsonify(error="Illegal move"), 400
+    b.push(mv)
+    g["last"] = [d["from"], d["to"]]
+    check_end(g)
+    if not g["over"]:
+        bot_move(g)
+        check_end(g)
+    return jsonify(payload(g))
+
+
+@app.route("/api/hint", methods=["POST"])
+def hint():
+    g = get_game()
+    if not g or g["over"]:
+        return jsonify(error="No game"), 400
+    with an_lock:
+        m = analyst.play(g["board"], chess.engine.Limit(depth=14)).move
+    return jsonify(from_=chess.square_name(m.from_square), to=chess.square_name(m.to_square))
+
+
+@app.route("/api/resign", methods=["POST"])
+def resign():
+    g = get_game()
+    if not g or g["over"]:
+        return jsonify(error="No game"), 400
+    finish(g, 0.0, "You resigned.")
+    return jsonify(payload(g))
+
+
+@app.route("/api/analyze", methods=["POST"])
+def analyze():
+    g = get_game()
+    if not g:
+        return jsonify(error="No game"), 400
+    moves = list(g["board"].move_stack)
+    evs, best = [], []
+    b = chess.Board()
+    with an_lock:
+        for m in moves:
+            info = analyst.analyse(b, chess.engine.Limit(depth=12))
+            evs.append(info["score"].white().score(mate_score=10000))
+            best.append(b.san(info["pv"][0]) if info.get("pv") else "?")
+            b.push(m)
+        evs.append(analyst.analyse(b, chess.engine.Limit(depth=12))["score"].white().score(mate_score=10000))
+    issues, losses, b = [], [], chess.Board()
+    for i, m in enumerate(moves):
+        white = b.turn == chess.WHITE
+        loss = min(1000, max(0, (evs[i] - evs[i + 1]) if white else (evs[i + 1] - evs[i])))
+        san = b.san(m)
+        if b.turn == g["player"]:
+            losses.append(loss)
+            tag = "Blunder" if loss > 300 else "Mistake" if loss > 150 else "Inaccuracy" if loss > 60 else ""
+            if tag:
+                issues.append(f"Move {b.fullmove_number}: {san} - {tag} (-{loss/100:.1f}). Better: {best[i]}")
+        b.push(m)
+    avg = round(sum(losses) / max(1, len(losses)))
+    return jsonify(acpl=avg, issues=issues)
 
 
 if __name__ == "__main__":
-    root = tk.Tk()
-    App(root)
-    root.mainloop()
+    # use host="0.0.0.0" to open it from your phone on the same Wi-Fi
+    app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)
